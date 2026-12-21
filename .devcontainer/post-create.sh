@@ -1,53 +1,70 @@
 #!/usr/bin/env bash
+# post-create.sh — dev container setup, run once after the container is created.
+# Runs the shared steps, then each script in post-create.d/ in name order, which
+# the template's layers contribute (for example the .NET tools or Playwright).
+# Idempotent: safe to re-run on container rebuild.
 set -euo pipefail
 
-# ── Blazor-specific pinned versions ──────────────────────────────────
-PLAYWRIGHT_CLI_VERSION="0.1.6"
-PLAYWRIGHT_MCP_VERSION="0.0.70"
-# ─────────────────────────────────────────────────────────────────────
-
-echo "==> Dev container setup starting (Blazor)..."
-
-# Shared setup (common across all templates)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/post-create-shared.sh"
+BASHRC_MARKER="# TheSereyn devcontainer managed block"
 
-# ── Playwright (Blazor-specific) ─────────────────────────────────────
-echo "--> Adding Playwright MCP to user-level Copilot config"
-python3 - "$PLAYWRIGHT_MCP_VERSION" << 'PYEOF'
-import json, sys
-path = "/home/vscode/.copilot/mcp.json"
-version = sys.argv[1]
-try:
-    with open(path) as f:
-        config = json.load(f)
-    config.setdefault("mcpServers", {})["playwright"] = {
-        "command": "npx",
-        "args": ["-y", f"@playwright/mcp@{version}"]
-    }
-    with open(path, "w") as f:
-        json.dump(config, f, indent=2)
-    print(f"Playwright MCP @{version} added to user-level config")
-except Exception as e:
-    print(f"Error: could not update mcp.json: {e}", file=sys.stderr)
-    sys.exit(1)
-PYEOF
+echo "==> Dev container setup starting..."
 
-echo "--> Installing Playwright CLI (pinned v${PLAYWRIGHT_CLI_VERSION})"
-if npm list -g @playwright/cli &>/dev/null; then
-  echo "  playwright-cli: already installed"
+echo "--> Verifying tool versions"
+node --version
+gh --version
+claude --version
+
+# ── Shell integration (idempotent via marker) ─────────────────────────
+echo "--> Configuring shell integration"
+if ! grep -qF "$BASHRC_MARKER" "$HOME/.bashrc" 2>/dev/null; then
+  cat >> "$HOME/.bashrc" << 'BASHRC'
+# TheSereyn devcontainer managed block
+# Ensure ~/.local/bin is on PATH (user-installed tools)
+export PATH="$HOME/.local/bin:$PATH"
+# End TheSereyn managed block
+BASHRC
+  echo "  .bashrc: managed block added"
 else
-  npm install -g "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}"
+  echo "  .bashrc: managed block already present, skipping"
 fi
-playwright-cli install --skills
 
-echo "--> Installing Playwright browser binaries (this may take 5-10 minutes)"
-npx -y "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" --help &>/dev/null || true
-npx playwright install --with-deps
+# ── Claude Code plugins ───────────────────────────────────────────────
+# enabledPlugins in .claude/settings.json turns a plugin on but never downloads
+# it, so install each one at project scope. This works before sign-in. A failed
+# install does not stop the container: the message says how to retry.
+echo "--> Installing Claude Code plugins"
+WORKSPACE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SETTINGS="$WORKSPACE_DIR/.claude/settings.json"
+mapfile -t PLUGINS < <(jq -r '.enabledPlugins // {} | to_entries[] | select(.value == true) | .key' "$SETTINGS")
+# A project-scope install records the plugin in .claude/settings.json, where it
+# already is. Keep the committed file byte for byte if its content is unchanged,
+# so a new project does not start with a modified file.
+SETTINGS_BEFORE="$(mktemp)"
+cp "$SETTINGS" "$SETTINGS_BEFORE"
+for plugin in "${PLUGINS[@]}"; do
+  # HTTPS, so cloning the marketplace needs no GitHub SSH key
+  if (cd "$WORKSPACE_DIR" && CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1 claude plugin install "$plugin" --scope project); then
+    echo "  $plugin: installed"
+  else
+    echo "  WARNING: $plugin did not install. Retry with: claude plugin install $plugin --scope project"
+  fi
+done
+if [[ "$(jq -cS . "$SETTINGS")" == "$(jq -cS . "$SETTINGS_BEFORE")" ]]; then
+  cp "$SETTINGS_BEFORE" "$SETTINGS"
+fi
+rm -f "$SETTINGS_BEFORE"
+
+# ── Steps from the template's layers ──────────────────────────────────
+for step in "$SCRIPT_DIR"/post-create.d/*.sh; do
+  [[ -e "$step" ]] || continue
+  echo "--> $(basename "$step")"
+  bash "$step"
+done
 
 echo "==> Dev container setup complete."
 echo ""
 echo "Next steps:"
-echo "  - Run the environment check in Copilot Chat: @workspace /environment-check"
-echo "  - Then run project setup: @workspace /project-setup"
-echo "  - Playwright browser binaries installed and ready"
+echo "  - Run 'claude' and sign in (the sign-in survives rebuilds)"
+echo "  - Approve the project MCP servers when Claude Code asks, if it has any"
+echo "  - Run /setup in Claude Code to configure the project"
